@@ -222,11 +222,28 @@ assert_contains "${INBOX_CONTENT}" "- [ ] [" "q appended todo checkbox"
 assert_contains "${INBOX_CONTENT}" "#idea #mobile 买充电宝" "q appended tags"
 assert_contains "${INBOX_CONTENT}" "来自管道的笔记" "q captured from stdin pipe"
 
-# Test brain-sync with local bare remote + second device simulation
+# Test brain-sync with local bare remote + simulated first-time SSH stderr warning
 BARE_REMOTE="${TMP_BASE}/brain-remote.git"
 git init --bare -b main "${BARE_REMOTE}" >/dev/null 2>&1
-brain-sync link "${BARE_REMOTE}" >/dev/null
-ok "brain-sync link initialized & pushed to bare remote"
+REAL_GIT="$(command -v git)"
+WARN_GIT_BIN="${TMP_BASE}/warn_git_bin"
+mkdir -p "${WARN_GIT_BIN}"
+cat > "${WARN_GIT_BIN}/git" <<EOF
+#!/usr/bin/env bash
+for arg in "\$@"; do
+  if [ "\${arg}" = "ls-remote" ]; then
+    echo "Warning: Permanently added 'github.com' (ED25519) to the list of known hosts." >&2
+    break
+  fi
+done
+exec "${REAL_GIT}" "\$@"
+EOF
+chmod +x "${WARN_GIT_BIN}/git"
+LINK_OUT="$(PATH="${WARN_GIT_BIN}:${PATH}" brain-sync link "${BARE_REMOTE}")"
+assert_contains "${LINK_OUT}" "检测到远端为空仓库，执行首次推送" "brain-sync link ignores SSH stderr warning on empty remote"
+git --git-dir="${BARE_REMOTE}" show-ref --verify --quiet refs/heads/main \
+  && ok "brain-sync link initialized & pushed main to empty bare remote" \
+  || fail "brain-sync link did not push main to bare remote"
 
 # Second device clones, commits, and pushes
 PC_CLONE="${TMP_BASE}/pc-brain"

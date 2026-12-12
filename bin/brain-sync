@@ -339,16 +339,23 @@ cmd_link() {
   fi
   ok "已绑定远端 origin -> ${remote_url}"
 
-  # 测试远端连通性并做首次同步
+  # 测试远端连通性并做首次同步（分离 stderr，避免首次 SSH 的 Permanently added 警告被误判为远端分支）
   info "测试远端连通性..."
   local remote_heads=""
+  local ls_err_file
+  ls_err_file="$(mktemp)"
   local ls_rc=0
-  remote_heads="$(run_with_timeout "${DEFAULT_TIMEOUT}" git -C "${BRAIN_DIR}" ls-remote --heads origin 2>&1)" || ls_rc=$?
+  remote_heads="$(run_with_timeout "${DEFAULT_TIMEOUT}" git -C "${BRAIN_DIR}" ls-remote --heads origin 2>"${ls_err_file}")" || ls_rc=$?
   if [ "${ls_rc}" -ne 0 ]; then
     warn "暂无法访问远端（若使用 SSH，请先将 ~/.ssh/id_ed25519.pub 添加到 GitHub）"
-    warn "详细输出: ${remote_heads}"
+    warn "详细输出: $(cat "${ls_err_file}" 2>/dev/null || true)"
+    rm -f "${ls_err_file}"
     return "${ls_rc}"
   fi
+  rm -f "${ls_err_file}"
+
+  # 仅保留合法的 refs/heads/* 记录
+  remote_heads="$(printf '%s\n' "${remote_heads}" | grep -E 'refs/heads/' || true)"
 
   # 确保当前本地有初始提交
   if ! git -C "${BRAIN_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
@@ -366,7 +373,16 @@ cmd_link() {
       ok "首次推送完成！现在电脑与手机已可双端同步"
     fi
   else
-    info "检测到远端已有历史提交，拉取并合并..."
+    # 若远端默认分支不是 main（例如 master），自动切换到远端实际存在的分支
+    if ! printf '%s\n' "${remote_heads}" | grep -Fq "refs/heads/${branch}"; then
+      local detected_branch
+      detected_branch="$(printf '%s\n' "${remote_heads}" | awk 'NR==1 {sub("refs/heads/", "", $2); print $2}')"
+      if [ -n "${detected_branch}" ]; then
+        info "远端分支为 ${detected_branch}，自动对齐分支名"
+        branch="${detected_branch}"
+      fi
+    fi
+    info "检测到远端已有历史提交，拉取并合并 (${branch})..."
     run_with_timeout "${DEFAULT_TIMEOUT}" git -C "${BRAIN_DIR}" fetch origin "${branch}" || true
     if git -C "${BRAIN_DIR}" rev-parse --verify "origin/${branch}" >/dev/null 2>&1; then
       git -C "${BRAIN_DIR}" branch -M "${branch}"
