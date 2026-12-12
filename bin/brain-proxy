@@ -1,0 +1,277 @@
+#!/usr/bin/env bash
+#
+# brain-proxy — 本地代理自动探测 / 手动设置 / 关闭 / 连通性测速工具
+# 子命令: auto | set <url|port> | off | test | status | env
+#
+
+set -euo pipefail
+
+CONFIG_DIR="${HOME}/.config/mobile-agy-kit"
+PROXY_ENV_FILE="${CONFIG_DIR}/proxy.env"
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET='\033[0m' C_BOLD='\033[1m' C_CYAN='\033[36m'
+  C_GREEN='\033[32m' C_YELLOW='\033[33m' C_RED='\033[31m' C_DIM='\033[2m'
+else
+  C_RESET='' C_BOLD='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED='' C_DIM=''
+fi
+
+usage() {
+  cat <<'EOF'
+brain-proxy — 移动端本地代理管理 (Clash / Mihomo / v2rayNG / NekoBox)
+
+用法:
+  brain-proxy auto [--export]          自动探测本机可用代理端口并保存
+  brain-proxy set <url|port> [--export]手动设置代理（如 7890 或 socks5h://127.0.0.1:10808）
+  brain-proxy off [--export]           关闭并清除已保存的代理配置
+  brain-proxy test                     测试 antigravity.google / github.com / 清华镜像连通性
+  brain-proxy status                   查看当前持久化与 Shell 生效状态
+  brain-proxy env                      输出可直接 eval 的 export 语句
+
+提示（立即让当前终端生效）:
+  eval "$(brain-proxy auto --export)"
+  eval "$(brain-proxy off --export)"
+EOF
+}
+
+tcp_open() {
+  local host="$1"
+  local port="$2"
+  if command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import socket, sys
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.settimeout(0.35)
+try:
+    s.connect((sys.argv[1], int(sys.argv[2])))
+    sys.exit(0)
+except Exception:
+    sys.exit(1)
+finally:
+    s.close()
+' "${host}" "${port}" 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+
+verify_proxy() {
+  local candidate="$1"
+  if ! command -v curl >/dev/null 2>&1; then
+    return 0
+  fi
+  curl --proxy "${candidate}" --connect-timeout 2 --max-time 4 -fsSI "https://www.gstatic.com/generate_204" >/dev/null 2>&1 \
+    || curl --proxy "${candidate}" --connect-timeout 2 --max-time 4 -fsSI "https://github.com" >/dev/null 2>&1
+}
+
+write_proxy_env() {
+  local url="$1"
+  mkdir -p "${CONFIG_DIR}"
+  cat > "${PROXY_ENV_FILE}" <<EOF
+# Managed by brain-proxy
+export http_proxy="${url}"
+export https_proxy="${url}"
+export HTTP_PROXY="${url}"
+export HTTPS_PROXY="${url}"
+export all_proxy="${url}"
+export ALL_PROXY="${url}"
+export no_proxy="127.0.0.1,localhost,::1"
+export NO_PROXY="127.0.0.1,localhost,::1"
+EOF
+}
+
+print_export_lines() {
+  if [ -f "${PROXY_ENV_FILE}" ]; then
+    grep '^export ' "${PROXY_ENV_FILE}" || true
+  else
+    cat <<'EOF'
+unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY all_proxy ALL_PROXY
+EOF
+  fi
+}
+
+cmd_auto() {
+  local export_mode=0
+  local skip_verify="${BRAIN_PROXY_SKIP_VERIFY:-0}"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --export) export_mode=1 ;;
+      --no-verify) skip_verify=1 ;;
+      *) echo "[ERR] auto 未知参数: $1" >&2; return 1 ;;
+    esac
+    shift
+  done
+
+  local http_ports=(7890 7897 10809 2080 20171 1081 8118 8888 8080)
+  local socks_ports=(7891 10808 1080 20170)
+  local found=""
+  local p candidate
+
+  for p in "${http_ports[@]}"; do
+    if tcp_open 127.0.0.1 "${p}"; then
+      candidate="http://127.0.0.1:${p}"
+      if [ "${skip_verify}" = "1" ] || verify_proxy "${candidate}"; then
+        found="${candidate}"
+        break
+      fi
+      candidate="socks5h://127.0.0.1:${p}"
+      if verify_proxy "${candidate}"; then
+        found="${candidate}"
+        break
+      fi
+    fi
+  done
+
+  if [ -z "${found}" ]; then
+    for p in "${socks_ports[@]}"; do
+      if tcp_open 127.0.0.1 "${p}"; then
+        candidate="socks5h://127.0.0.1:${p}"
+        if [ "${skip_verify}" = "1" ] || verify_proxy "${candidate}"; then
+          found="${candidate}"
+          break
+        fi
+      fi
+    done
+  fi
+
+  if [ -n "${found}" ]; then
+    write_proxy_env "${found}"
+    if [ "${export_mode}" -eq 1 ]; then
+      print_export_lines
+    else
+      printf '%b✓ 自动探测到可用本地代理:%b %s\n' "${C_GREEN}" "${C_RESET}" "${found}"
+      printf '  已写入: %s\n' "${PROXY_ENV_FILE}"
+      printf '  当前终端立即生效: %beval "$(brain-proxy env)"%b\n' "${C_CYAN}" "${C_RESET}"
+    fi
+    return 0
+  fi
+
+  if [ "${export_mode}" -eq 1 ]; then
+    echo "# no local proxy port detected"
+  else
+    printf '%bℹ 未探测到可用本地代理端口%b（若你开启了系统 VPN / TUN 模式，直接联网即可）\n' "${C_YELLOW}" "${C_RESET}"
+    printf '  如需手动指定端口: brain-proxy set http://127.0.0.1:7890\n'
+  fi
+  return 1
+}
+
+cmd_set() {
+  local raw="${1:-}"
+  shift || true
+  local export_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --export) export_mode=1 ;;
+      *) echo "[ERR] set 未知参数: $1" >&2; return 1 ;;
+    esac
+    shift
+  done
+
+  if [ -z "${raw}" ]; then
+    echo "[ERR] 请提供代理地址或端口号，例如: brain-proxy set 7890 或 brain-proxy set socks5h://127.0.0.1:10808" >&2
+    return 1
+  fi
+
+  local url="${raw}"
+  if [[ "${url}" =~ ^[0-9]+$ ]]; then
+    url="http://127.0.0.1:${url}"
+  elif ! [[ "${url}" =~ ^[a-zA-Z0-9+.-]+:// ]]; then
+    url="http://${url}"
+  fi
+
+  write_proxy_env "${url}"
+  if [ "${export_mode}" -eq 1 ]; then
+    print_export_lines
+  else
+    printf '%b✓ 已保存代理:%b %s\n' "${C_GREEN}" "${C_RESET}" "${url}"
+    printf '  当前终端立即生效: %beval "$(brain-proxy env)"%b\n' "${C_CYAN}" "${C_RESET}"
+  fi
+}
+
+cmd_off() {
+  local export_mode=0
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --export) export_mode=1 ;;
+      *) echo "[ERR] off 未知参数: $1" >&2; return 1 ;;
+    esac
+    shift
+  done
+
+  rm -f "${PROXY_ENV_FILE}"
+  if [ "${export_mode}" -eq 1 ]; then
+    print_export_lines
+  else
+    printf '%b✓ 已清除持久化代理配置%b (%s)\n' "${C_GREEN}" "${C_RESET}" "${PROXY_ENV_FILE}"
+    printf '  清除当前终端变量: %beval "$(brain-proxy off --export)"%b\n' "${C_CYAN}" "${C_RESET}"
+  fi
+}
+
+cmd_status() {
+  printf '%b🌐 代理配置状态%b\n' "${C_BOLD}${C_CYAN}" "${C_RESET}"
+  if [ -f "${PROXY_ENV_FILE}" ]; then
+    local saved
+    saved="$(grep '^export https_proxy=' "${PROXY_ENV_FILE}" | head -n 1 | cut -d'"' -f2 || true)"
+    printf '  持久化配置 (%s): %b%s%b\n' "${PROXY_ENV_FILE}" "${C_GREEN}" "${saved:-已配置}" "${C_RESET}"
+  else
+    printf '  持久化配置: %b未设置（直连 / 系统 TUN VPN 模式）%b\n' "${C_DIM}" "${C_RESET}"
+  fi
+  printf '  当前 Shell https_proxy: %s\n' "${https_proxy:-${HTTPS_PROXY:-(未设置)}}"
+  printf '  当前 Shell all_proxy  : %s\n' "${all_proxy:-${ALL_PROXY:-(未设置)}}"
+}
+
+cmd_test() {
+  if [ -f "${PROXY_ENV_FILE}" ]; then
+    # shellcheck disable=SC1090
+    source "${PROXY_ENV_FILE}" || true
+  fi
+
+  local active="${https_proxy:-${HTTPS_PROXY:-${http_proxy:-${HTTP_PROXY:-直连/TUN}}}}"
+  printf '%b🔍 连通性测试%b (当前通道: %s)\n' "${C_BOLD}${C_CYAN}" "${C_RESET}" "${active}"
+
+  local targets=(
+    "Antigravity|https://antigravity.google/cli/install.sh"
+    "GitHub|https://github.com"
+    "清华 TUNA|https://mirrors.tuna.tsinghua.edu.cn"
+  )
+
+  local entry name url out code ms failures=0
+  for entry in "${targets[@]}"; do
+    name="${entry%%|*}"
+    url="${entry#*|}"
+    out="$(curl -fsSI --connect-timeout 5 --max-time 8 -o /dev/null -w '%{http_code} %{time_total}' "${url}" 2>/dev/null || echo '000 0')"
+    code="$(printf '%s' "${out}" | awk '{print $1}')"
+    ms="$(python3 -c 'import sys; print(int(float(sys.argv[1])*1000))' "$(printf '%s' "${out}" | awk '{print $2}')" 2>/dev/null || echo '?')"
+    if [ "${code}" != "000" ] && [ "${code}" -lt 500 ] 2>/dev/null; then
+      printf '  %b✓%b %-12s HTTP %-3s  %sms\n' "${C_GREEN}" "${C_RESET}" "${name}" "${code}" "${ms}"
+    else
+      printf '  %b✗%b %-12s 无法连接\n' "${C_RED}" "${C_RESET}" "${name}"
+      failures=$((failures + 1))
+    fi
+  done
+
+  [ "${failures}" -eq 0 ]
+}
+
+main() {
+  local sub="${1:-status}"
+  shift || true
+  case "${sub}" in
+    auto)   cmd_auto "$@" ;;
+    set)    cmd_set "$@" ;;
+    off)    cmd_off "$@" ;;
+    test)   cmd_test "$@" ;;
+    status) cmd_status "$@" ;;
+    env)    print_export_lines ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      echo "[ERR] 未知子命令: ${sub}" >&2
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

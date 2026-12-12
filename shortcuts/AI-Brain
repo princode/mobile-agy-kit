@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Termux:Widget — 一键启动私人大脑 (ai + tmux + 同步 + 小闹表)
+export PATH="${HOME}/.local/bin:${PATH}"
+exec "${HOME}/.local/bin/ai"

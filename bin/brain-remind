@@ -1,0 +1,800 @@
+#!/usr/bin/env python3
+"""
+brain-remind — 纯 Python 3 标准库周期提醒与打卡静音系统
+
+支持周期类型:
+  - daily   : 每日提醒（周期键: YYYY-MM-DD）
+  - weekly  : 每周提醒（weekday 1=周一..7=周日，周期键: YYYY-Www）
+  - monthly : 每月提醒（day 1..31 自动适配闰年/月末，周期键: YYYY-MM）
+  - once    : 一次性提醒（date YYYY-MM-DD，周期键: once）
+
+子命令:
+  - list    : 查看所有提醒与超期/到期状态
+  - banner  : 输出适配手机窄屏的顶部“小闹表”横幅
+  - add     : 添加提醒
+  - done    : 打卡静音当前周期（含超期/临期）
+  - undo    : 撤销最近一次打卡
+  - remove  : 删除提醒（别名 rm）
+  - hook    : Antigravity SessionStart Hook 入口（严格 protojson camelCase）
+"""
+
+from __future__ import annotations
+
+import argparse
+import calendar
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+WEEKDAY_ALIASES: Dict[str, int] = {
+    "1": 1, "mon": 1, "monday": 1, "周一": 1, "星期一": 1, "一": 1,
+    "2": 2, "tue": 2, "tues": 2, "tuesday": 2, "周二": 2, "星期二": 2, "二": 2,
+    "3": 3, "wed": 3, "wednesday": 3, "周三": 3, "星期三": 3, "三": 3,
+    "4": 4, "thu": 4, "thur": 4, "thurs": 4, "thursday": 4, "周四": 4, "星期四": 4, "四": 4,
+    "5": 5, "fri": 5, "friday": 5, "周五": 5, "星期五": 5, "五": 5,
+    "6": 6, "sat": 6, "saturday": 6, "周六": 6, "星期六": 6, "六": 6,
+    "7": 7, "sun": 7, "sunday": 7, "周日": 7, "周天": 7, "星期日": 7, "星期天": 7, "日": 7,
+}
+WEEKDAY_CN = {1: "周一", 2: "周二", 3: "周三", 4: "周四", 5: "周五", 6: "周六", 7: "周日"}
+
+
+class Ansi:
+    RESET = "\033[0m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RED = "\033[31m"
+    GREEN = "\033[32m"
+    YELLOW = "\033[33m"
+    CYAN = "\033[36m"
+    BG_RED = "\033[41;97;1m"
+
+
+def use_color(no_color: bool = False) -> bool:
+    if no_color or os.environ.get("NO_COLOR"):
+        return False
+    return sys.stdout.isatty()
+
+
+def paint(text: str, code: str, enabled: bool) -> str:
+    return f"{code}{text}{Ansi.RESET}" if enabled else text
+
+
+def parse_date(value: Optional[str]) -> Optional[dt.date]:
+    if not value:
+        return None
+    try:
+        return dt.date.fromisoformat(value.strip()[:10])
+    except ValueError:
+        return None
+
+
+def get_today(override: Optional[str] = None) -> dt.date:
+    raw = override or os.environ.get("BRAIN_REMIND_TODAY")
+    if raw:
+        parsed = parse_date(raw)
+        if parsed is None:
+            raise ValueError(f"无效日期格式: {raw}（应为 YYYY-MM-DD）")
+        return parsed
+    return dt.date.today()
+
+
+def resolve_data_path(file_arg: Optional[str] = None, workspace_hint: Optional[str] = None) -> Path:
+    if file_arg:
+        return Path(file_arg).expanduser()
+    env_file = os.environ.get("BRAIN_REMINDERS_FILE")
+    if env_file:
+        return Path(env_file).expanduser()
+    if workspace_hint:
+        candidate = Path(workspace_hint).expanduser() / "reminders.json"
+        if candidate.exists():
+            return candidate
+    brain_dir = Path(os.environ.get("BRAIN_DIR", str(Path.home() / "brain"))).expanduser()
+    return brain_dir / "reminders.json"
+
+
+def load_store(path: Path) -> Dict[str, Any]:
+    if not path.exists():
+        return {"version": 1, "reminders": []}
+    try:
+        with path.open("r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, dict):
+            return {"version": 1, "reminders": []}
+        if not isinstance(data.get("reminders"), list):
+            data["reminders"] = []
+        data.setdefault("version", 1)
+        return data
+    except (OSError, json.JSONDecodeError):
+        return {"version": 1, "reminders": []}
+
+
+def save_store(path: Path, data: Dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8") as f:
+        json.dump(data, f, indent=2, ensure_ascii=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def clamped_month_date(year: int, month: int, day: int) -> dt.date:
+    last_day = calendar.monthrange(year, month)[1]
+    return dt.date(year, month, max(1, min(day, last_day)))
+
+
+def shift_month(year: int, month: int, delta: int) -> Tuple[int, int]:
+    total = (year * 12 + (month - 1)) + delta
+    return total // 12, (total % 12) + 1
+
+
+def iso_week_period(d: dt.date) -> str:
+    iso = d.isocalendar()
+    return f"{iso[0]}-W{iso[1]:02d}"
+
+
+def month_period(d: dt.date) -> str:
+    return f"{d.year:04d}-{d.month:02d}"
+
+
+def format_schedule(rem: Dict[str, Any]) -> str:
+    sched = rem.get("schedule", "once")
+    if sched == "daily":
+        return "每日"
+    if sched == "weekly":
+        wd = int(rem.get("weekday", 1))
+        return f"每{WEEKDAY_CN.get(wd, f'周{wd}')}"
+    if sched == "monthly":
+        day = int(rem.get("day", 1))
+        return f"每月{day}日"
+    if sched == "once":
+        return f"单次 {rem.get('date', '')}"
+    return sched
+
+
+def evaluate_reminder(rem: Dict[str, Any], today: dt.date) -> Dict[str, Any]:
+    """
+    计算提醒在 today 时的活跃状态与目标周期键。
+
+    返回字段:
+      - status: 'overdue' | 'due' | 'upcoming' | 'done' | 'future' | 'disabled'
+      - due_date: dt.date | None
+      - days_delta: int (due_date - today；负数表示已超期)
+      - period_key: str (打卡/撤销时使用的周期标识)
+      - alert: bool (是否应在顶部小闹表/Hook 中主动提醒)
+    """
+    if not rem.get("enabled", True):
+        return {
+            "status": "disabled",
+            "due_date": None,
+            "days_delta": 99999,
+            "period_key": "",
+            "alert": False,
+        }
+
+    sched = rem.get("schedule", "once")
+    done_periods = list(rem.get("done_periods") or [])
+    last_done = parse_date(rem.get("last_done"))
+    created_at = parse_date(rem.get("created_at"))
+
+    if sched == "daily":
+        period = today.isoformat()
+        if period in done_periods or last_done == today:
+            return {
+                "status": "done",
+                "due_date": today,
+                "days_delta": 0,
+                "period_key": period,
+                "alert": False,
+            }
+        return {
+            "status": "due",
+            "due_date": today,
+            "days_delta": 0,
+            "period_key": period,
+            "alert": True,
+        }
+
+    if sched == "once":
+        due_date = parse_date(rem.get("date"))
+        if due_date is None:
+            return {
+                "status": "future",
+                "due_date": None,
+                "days_delta": 99999,
+                "period_key": "once",
+                "alert": False,
+            }
+        lead = int(rem.get("lead_days", 3))
+        period = "once"
+        if period in done_periods or due_date.isoformat() in done_periods or last_done is not None:
+            return {
+                "status": "done",
+                "due_date": due_date,
+                "days_delta": (due_date - today).days,
+                "period_key": period,
+                "alert": False,
+            }
+        delta = (due_date - today).days
+        if delta < 0:
+            status, alert = "overdue", True
+        elif delta == 0:
+            status, alert = "due", True
+        elif delta <= lead:
+            status, alert = "upcoming", True
+        else:
+            status, alert = "future", False
+        return {
+            "status": status,
+            "due_date": due_date,
+            "days_delta": delta,
+            "period_key": period,
+            "alert": alert,
+        }
+
+    if sched == "weekly":
+        weekday = max(1, min(7, int(rem.get("weekday", 1))))
+        lead = int(rem.get("lead_days", 1))
+        week_monday = today - dt.timedelta(days=today.isoweekday() - 1)
+        prev_due = week_monday - dt.timedelta(days=7) + dt.timedelta(days=weekday - 1)
+        curr_due = week_monday + dt.timedelta(days=weekday - 1)
+        next_due = week_monday + dt.timedelta(days=7) + dt.timedelta(days=weekday - 1)
+
+        candidates = [
+            (prev_due, iso_week_period(prev_due)),
+            (curr_due, iso_week_period(curr_due)),
+            (next_due, iso_week_period(next_due)),
+        ]
+        return _select_periodic_state(candidates, today, lead, done_periods, created_at)
+
+    if sched == "monthly":
+        day = max(1, min(31, int(rem.get("day", 1))))
+        lead = int(rem.get("lead_days", 3))
+        py, pm = shift_month(today.year, today.month, -1)
+        ny, nm = shift_month(today.year, today.month, 1)
+        prev_due = clamped_month_date(py, pm, day)
+        curr_due = clamped_month_date(today.year, today.month, day)
+        next_due = clamped_month_date(ny, nm, day)
+
+        candidates = [
+            (prev_due, month_period(prev_due)),
+            (curr_due, month_period(curr_due)),
+            (next_due, month_period(next_due)),
+        ]
+        return _select_periodic_state(candidates, today, lead, done_periods, created_at)
+
+    return {
+        "status": "future",
+        "due_date": None,
+        "days_delta": 99999,
+        "period_key": "",
+        "alert": False,
+    }
+
+
+def _select_periodic_state(
+    candidates: List[Tuple[dt.date, str]],
+    today: dt.date,
+    lead: int,
+    done_periods: List[str],
+    created_at: Optional[dt.date],
+) -> Dict[str, Any]:
+    """从 [上一周期, 当前周期, 下一周期] 中选出最应展示的状态。"""
+    # 1) 优先检查所有已到期/超期但未打卡、且晚于等于创建日期的周期
+    for due_date, period in candidates:
+        delta = (due_date - today).days
+        if delta <= 0:
+            if period in done_periods:
+                continue
+            if created_at is not None and due_date < created_at:
+                continue
+            return {
+                "status": "overdue" if delta < 0 else "due",
+                "due_date": due_date,
+                "days_delta": delta,
+                "period_key": period,
+                "alert": True,
+            }
+
+    # 2) 检查未来处于 lead_days 预警窗口内且尚未提前打卡的周期
+    for due_date, period in candidates:
+        delta = (due_date - today).days
+        if 0 < delta <= lead:
+            if period in done_periods:
+                return {
+                    "status": "done",
+                    "due_date": due_date,
+                    "days_delta": delta,
+                    "period_key": period,
+                    "alert": False,
+                }
+            return {
+                "status": "upcoming",
+                "due_date": due_date,
+                "days_delta": delta,
+                "period_key": period,
+                "alert": True,
+            }
+
+    # 3) 若当前周期（或下一周期）已打卡，展示已打卡静音状态
+    curr_due, curr_period = candidates[1]
+    next_due, next_period = candidates[2]
+    if curr_period in done_periods:
+        return {
+            "status": "done",
+            "due_date": next_due,
+            "days_delta": (next_due - today).days,
+            "period_key": curr_period,
+            "alert": False,
+        }
+    if next_period in done_periods:
+        return {
+            "status": "done",
+            "due_date": next_due,
+            "days_delta": (next_due - today).days,
+            "period_key": next_period,
+            "alert": False,
+        }
+
+    # 4) 否则找到最近的一个未来周期
+    for due_date, period in candidates:
+        delta = (due_date - today).days
+        if delta > 0:
+            return {
+                "status": "future",
+                "due_date": due_date,
+                "days_delta": delta,
+                "period_key": period,
+                "alert": False,
+            }
+
+    return {
+        "status": "future",
+        "due_date": next_due,
+        "days_delta": (next_due - today).days,
+        "period_key": next_period,
+        "alert": False,
+    }
+
+
+def sort_key_eval(item: Tuple[int, Dict[str, Any], Dict[str, Any]]) -> Tuple[int, int, str]:
+    idx, rem, st = item
+    order = {"overdue": 0, "due": 1, "upcoming": 2, "future": 3, "done": 4, "disabled": 5}
+    return (order.get(st["status"], 9), st["days_delta"], rem.get("id", str(idx)))
+
+
+def find_reminder(reminders: List[Dict[str, Any]], query: str) -> Tuple[int, Dict[str, Any]]:
+    # 1. 精确 ID 匹配
+    for i, r in enumerate(reminders):
+        if str(r.get("id", "")) == query:
+            return i, r
+    # 2. 1-based 序号匹配
+    if query.isdigit():
+        idx = int(query) - 1
+        if 0 <= idx < len(reminders):
+            return idx, reminders[idx]
+    # 3. ID 前缀唯一匹配
+    matches = [(i, r) for i, r in enumerate(reminders) if str(r.get("id", "")).startswith(query)]
+    if len(matches) == 1:
+        return matches[0]
+    if len(matches) > 1:
+        ids = ", ".join(str(r.get("id")) for _, r in matches)
+        raise KeyError(f"前缀 '{query}' 匹配到多个提醒: {ids}")
+    raise KeyError(f"未找到提醒: '{query}'（可先运行 brain-remind list 查看 ID）")
+
+
+def generate_id(title: str, existing_ids: set[str]) -> str:
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-")
+    if not slug:
+        n = 1
+        while f"r{n}" in existing_ids:
+            n += 1
+        return f"r{n}"
+    base = slug[:24].strip("-") or "rem"
+    candidate = base
+    n = 2
+    while candidate in existing_ids:
+        candidate = f"{base}-{n}"
+        n += 1
+    return candidate
+
+
+def status_badge(st: Dict[str, Any], color: bool) -> str:
+    status = st["status"]
+    delta = st["days_delta"]
+    if status == "overdue":
+        return paint(f"🔴 超期{-delta}天", Ansi.BG_RED, color)
+    if status == "due":
+        return paint("🟠 今日到期", Ansi.BOLD + Ansi.YELLOW, color)
+    if status == "upcoming":
+        return paint(f"🔵 {delta}天后", Ansi.CYAN, color)
+    if status == "done":
+        return paint("✅ 已打卡", Ansi.GREEN, color)
+    if status == "disabled":
+        return paint("⏸ 已停用", Ansi.DIM, color)
+    return paint(f"⚪ {delta}天后", Ansi.DIM, color)
+
+
+def truncate_text(text: str, max_len: int) -> str:
+    if max_len <= 3 or len(text) <= max_len:
+        return text
+    return text[: max_len - 1] + "…"
+
+
+# ---------- 子命令实现 ----------
+
+def cmd_list(args: argparse.Namespace) -> int:
+    today = get_today(args.today)
+    path = resolve_data_path(args.file)
+    store = load_store(path)
+    reminders = store["reminders"]
+
+    evaluated = [(i + 1, r, evaluate_reminder(r, today)) for i, r in enumerate(reminders)]
+    evaluated.sort(key=sort_key_eval)
+
+    if args.json:
+        payload = []
+        for idx, r, st in evaluated:
+            payload.append({
+                "index": idx,
+                "id": r.get("id"),
+                "title": r.get("title"),
+                "schedule": r.get("schedule"),
+                "schedule_label": format_schedule(r),
+                "status": st["status"],
+                "due_date": st["due_date"].isoformat() if st["due_date"] else None,
+                "days_delta": st["days_delta"],
+                "period_key": st["period_key"],
+                "alert": st["alert"],
+                "last_done": r.get("last_done"),
+                "notes": r.get("notes", ""),
+            })
+        print(json.dumps({"today": today.isoformat(), "reminders": payload}, ensure_ascii=False, indent=2))
+        return 0
+
+    color = use_color(args.no_color)
+    print(paint(f"⏰ 提醒清单 ({today.isoformat()}) — {path}", Ansi.BOLD + Ansi.CYAN, color))
+    if not evaluated:
+        print("  (暂无提醒，运行 `brain-remind add \"还信用卡\" --schedule monthly --day 10` 添加)")
+        return 0
+
+    for idx, r, st in evaluated:
+        if not args.all and st["status"] == "disabled":
+            continue
+        badge = status_badge(st, color)
+        rid = r.get("id", str(idx))
+        title = r.get("title", "")
+        sched = format_schedule(r)
+        due_str = st["due_date"].isoformat() if st["due_date"] else "-"
+        notes = f" · {r['notes']}" if r.get("notes") else ""
+        print(f"  {idx:>2}. {badge}  {paint(title, Ansi.BOLD, color)}  [{rid}] ({sched}, {due_str}){notes}")
+    return 0
+
+
+def cmd_banner(args: argparse.Namespace) -> int:
+    today = get_today(args.today)
+    path = resolve_data_path(args.file)
+    store = load_store(path)
+    reminders = store["reminders"]
+    color = use_color(args.no_color)
+
+    width = args.width
+    if width is None:
+        width = shutil.get_terminal_size((80, 24)).columns
+    width = max(32, min(width, 96))
+
+    evaluated = [(i + 1, r, evaluate_reminder(r, today)) for i, r in enumerate(reminders)]
+    alerts = [item for item in evaluated if item[2]["alert"]]
+    alerts.sort(key=sort_key_eval)
+
+    if not alerts:
+        if args.quiet_if_empty:
+            return 0
+        total = sum(1 for r in reminders if r.get("enabled", True))
+        msg = f"⏰ 小闹表 ({today.strftime('%m-%d')}): 今日无待办提醒 (守护 {total} 项)"
+        print(paint(truncate_text(msg, width), Ansi.DIM, color))
+        return 0
+
+    overdue_cnt = sum(1 for _, _, st in alerts if st["status"] == "overdue")
+    due_cnt = sum(1 for _, _, st in alerts if st["status"] == "due")
+    up_cnt = sum(1 for _, _, st in alerts if st["status"] == "upcoming")
+
+    line = "─" * min(width, 60)
+    header_parts = [f"⏰ 小闹表 {today.strftime('%m-%d')}"]
+    if overdue_cnt:
+        header_parts.append(paint(f"超期:{overdue_cnt}", Ansi.BG_RED, color))
+    if due_cnt:
+        header_parts.append(paint(f"今日:{due_cnt}", Ansi.BOLD + Ansi.YELLOW, color))
+    if up_cnt:
+        header_parts.append(paint(f"临近:{up_cnt}", Ansi.CYAN, color))
+
+    print(paint(line, Ansi.DIM, color))
+    print(" ".join(header_parts))
+    for _, r, st in alerts:
+        badge = status_badge(st, color)
+        rid = r.get("id", "")
+        title = truncate_text(r.get("title", ""), max(14, width - 26))
+        if st["status"] == "overdue":
+            title_out = paint(title, Ansi.BOLD + Ansi.RED, color)
+        elif st["status"] == "due":
+            title_out = paint(title, Ansi.BOLD + Ansi.YELLOW, color)
+        else:
+            title_out = title
+        print(f"  {badge} {title_out} {paint(f'[{rid}]', Ansi.DIM, color)}")
+    print(paint("  打卡静音: brain-remind done <id>", Ansi.DIM, color))
+    print(paint(line, Ansi.DIM, color))
+    return 0
+
+
+def cmd_add(args: argparse.Namespace) -> int:
+    today = get_today(args.today)
+    path = resolve_data_path(args.file)
+    store = load_store(path)
+    reminders = store["reminders"]
+
+    sched = args.schedule
+    rem: Dict[str, Any] = {
+        "title": args.title.strip(),
+        "schedule": sched,
+        "notes": args.notes or "",
+        "enabled": True,
+        "created_at": today.isoformat(),
+        "last_done": None,
+        "done_periods": [],
+    }
+
+    if sched == "daily":
+        rem["lead_days"] = args.lead if args.lead is not None else 0
+    elif sched == "weekly":
+        if not args.weekday:
+            print("[ERR] weekly 周期必须指定 --weekday（如 mon..sun、1..7 或 周一..周日）", file=sys.stderr)
+            return 1
+        wd_key = str(args.weekday).strip().lower()
+        if wd_key not in WEEKDAY_ALIASES:
+            print(f"[ERR] 无效的 --weekday: {args.weekday}", file=sys.stderr)
+            return 1
+        rem["weekday"] = WEEKDAY_ALIASES[wd_key]
+        rem["lead_days"] = args.lead if args.lead is not None else 1
+    elif sched == "monthly":
+        if args.day is None or not (1 <= args.day <= 31):
+            print("[ERR] monthly 周期必须指定 --day 1..31", file=sys.stderr)
+            return 1
+        rem["day"] = args.day
+        rem["lead_days"] = args.lead if args.lead is not None else 3
+    elif sched == "once":
+        if not args.date or parse_date(args.date) is None:
+            print("[ERR] once 周期必须指定有效日期 --date YYYY-MM-DD", file=sys.stderr)
+            return 1
+        rem["date"] = parse_date(args.date).isoformat()
+        rem["lead_days"] = args.lead if args.lead is not None else 3
+
+    existing_ids = {str(r.get("id", "")) for r in reminders}
+    if args.id:
+        if args.id in existing_ids:
+            print(f"[ERR] ID '{args.id}' 已存在，请换一个 --id", file=sys.stderr)
+            return 1
+        rem["id"] = args.id
+    else:
+        rem["id"] = generate_id(rem["title"], existing_ids)
+
+    reminders.append(rem)
+    save_store(path, store)
+    print(f"✓ 已添加提醒 [{rem['id']}]: {rem['title']} ({format_schedule(rem)})")
+    return 0
+
+
+def cmd_done(args: argparse.Namespace) -> int:
+    today = get_today(args.today)
+    path = resolve_data_path(args.file)
+    store = load_store(path)
+    reminders = store["reminders"]
+
+    try:
+        _, rem = find_reminder(reminders, args.target)
+    except KeyError as exc:
+        print(f"[ERR] {exc}", file=sys.stderr)
+        return 1
+
+    st = evaluate_reminder(rem, today)
+    period = args.period or st["period_key"]
+    if not period:
+        period = today.isoformat()
+
+    done_periods = list(rem.get("done_periods") or [])
+    if period not in done_periods:
+        done_periods.append(period)
+    # 保留最近 36 条打卡记录避免文件无限膨胀
+    rem["done_periods"] = done_periods[-36:]
+    rem["last_done"] = today.isoformat()
+
+    save_store(path, store)
+    print(f"✅ 已打卡静音 [{rem['id']}]: {rem['title']} (周期: {period})")
+    return 0
+
+
+def cmd_undo(args: argparse.Namespace) -> int:
+    today = get_today(args.today)
+    path = resolve_data_path(args.file)
+    store = load_store(path)
+    reminders = store["reminders"]
+
+    try:
+        _, rem = find_reminder(reminders, args.target)
+    except KeyError as exc:
+        print(f"[ERR] {exc}", file=sys.stderr)
+        return 1
+
+    done_periods = list(rem.get("done_periods") or [])
+    if not done_periods and not rem.get("last_done"):
+        print(f"ℹ [{rem['id']}] 没有可撤销的打卡记录")
+        return 0
+
+    removed = done_periods.pop() if done_periods else str(rem.get("last_done"))
+    rem["done_periods"] = done_periods
+    rem["last_done"] = None if not done_periods else (today.isoformat() if done_periods[-1] == today.isoformat() else None)
+
+    save_store(path, store)
+    print(f"↩ 已撤销打卡 [{rem['id']}]: {rem['title']} (已移除周期: {removed})")
+    return 0
+
+
+def cmd_remove(args: argparse.Namespace) -> int:
+    path = resolve_data_path(args.file)
+    store = load_store(path)
+    reminders = store["reminders"]
+
+    try:
+        idx, rem = find_reminder(reminders, args.target)
+    except KeyError as exc:
+        print(f"[ERR] {exc}", file=sys.stderr)
+        return 1
+
+    reminders.pop(idx)
+    save_store(path, store)
+    print(f"🗑 已删除提醒 [{rem['id']}]: {rem['title']}")
+    return 0
+
+
+def cmd_hook(args: argparse.Namespace) -> int:
+    """
+    Antigravity SessionStart Hook 协议实现：
+      - 从 stdin 读取 hook JSON（获取 cwd / workspacePaths）
+      - 严格按照 protojson camelCase 输出 {"injectSteps": [...]} 或 {}
+      - 始终退出码 0（绝不阻塞会话启动）
+    """
+    workspace_hint: Optional[str] = None
+    try:
+        if not sys.stdin.isatty():
+            raw = sys.stdin.read().strip()
+            if raw:
+                payload = json.loads(raw)
+                if isinstance(payload, dict):
+                    cwd = payload.get("cwd")
+                    wpaths = payload.get("workspacePaths") or []
+                    if isinstance(cwd, str) and cwd:
+                        workspace_hint = cwd
+                    elif isinstance(wpaths, list) and wpaths and isinstance(wpaths[0], str):
+                        workspace_hint = wpaths[0]
+    except Exception:
+        pass
+
+    try:
+        today = get_today(args.today)
+        path = resolve_data_path(args.file, workspace_hint=workspace_hint)
+        store = load_store(path)
+        reminders = store["reminders"]
+        evaluated = [(i + 1, r, evaluate_reminder(r, today)) for i, r in enumerate(reminders)]
+        alerts = [item for item in evaluated if item[2]["alert"]]
+        alerts.sort(key=sort_key_eval)
+
+        if not alerts:
+            print("{}")
+            return 0
+
+        lines = [
+            f"[Personal Brain 周期提醒小闹表 - {today.isoformat()}]",
+            "以下提醒已超期、今日到期或临近到期。请在首轮回复顶部用 1-3 行简短提醒用户；若用户表示已完成，请执行 `brain-remind done <id>` 打卡静音：",
+        ]
+        for _, r, st in alerts:
+            delta = st["days_delta"]
+            if st["status"] == "overdue":
+                tag = f"超期 {-delta} 天"
+            elif st["status"] == "due":
+                tag = "今日到期"
+            else:
+                tag = f"{delta} 天后到期"
+            due_str = st["due_date"].isoformat() if st["due_date"] else "-"
+            notes = f" | 备注: {r['notes']}" if r.get("notes") else ""
+            lines.append(
+                f"- [{tag}] {r.get('title', '')} (id: {r.get('id', '')}, {format_schedule(r)}, 目标日: {due_str}){notes}"
+            )
+
+        result = {
+            "injectSteps": [
+                {
+                    "systemMessage": {
+                        "systemMessage": "\n".join(lines)
+                    }
+                }
+            ]
+        }
+        print(json.dumps(result, ensure_ascii=False))
+        return 0
+    except Exception:
+        print("{}")
+        return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="brain-remind",
+        description="纯 Python 标准库周期提醒小闹表 (monthly/weekly/daily/once)",
+    )
+    parser.add_argument("--file", help="指定 reminders.json 路径（默认: ~/brain/reminders.json）")
+    parser.add_argument("--today", help="覆盖当前日期 YYYY-MM-DD（用于测试）")
+    parser.add_argument("--no-color", action="store_true", help="禁用 ANSI 颜色输出")
+
+    sub = parser.add_subparsers(dest="command")
+
+    p_list = sub.add_parser("list", help="查看全部提醒及状态")
+    p_list.add_argument("--all", action="store_true", help="包含已停用提醒")
+    p_list.add_argument("--json", action="store_true", help="以 JSON 格式输出")
+    p_list.set_defaults(func=cmd_list)
+
+    p_banner = sub.add_parser("banner", help="输出窄屏友好的顶部小闹表横幅")
+    p_banner.add_argument("--width", type=int, default=None, help="终端列宽")
+    p_banner.add_argument("--quiet-if-empty", action="store_true", help="无提醒时不输出任何内容")
+    p_banner.set_defaults(func=cmd_banner)
+
+    p_add = sub.add_parser("add", help="添加新提醒")
+    p_add.add_argument("title", help="提醒标题")
+    p_add.add_argument(
+        "--schedule", "-s",
+        required=True,
+        choices=["daily", "weekly", "monthly", "once"],
+        help="周期类型: daily | weekly | monthly | once",
+    )
+    p_add.add_argument("--day", type=int, help="monthly 的日期 (1..31)")
+    p_add.add_argument("--weekday", "-w", help="weekly 的星期 (mon..sun / 1..7 / 周一..周日)")
+    p_add.add_argument("--date", help="once 的目标日期 (YYYY-MM-DD)")
+    p_add.add_argument("--lead", type=int, default=None, help="提前预警天数")
+    p_add.add_argument("--id", help="自定义短 ID")
+    p_add.add_argument("--notes", "-n", default="", help="备注信息")
+    p_add.set_defaults(func=cmd_add)
+
+    p_done = sub.add_parser("done", help="打卡静音当前周期")
+    p_done.add_argument("target", help="提醒 ID、前缀或列表序号")
+    p_done.add_argument("--period", help="手动指定打卡周期键（如 2026-12）")
+    p_done.set_defaults(func=cmd_done)
+
+    p_undo = sub.add_parser("undo", help="撤销最近一次打卡")
+    p_undo.add_argument("target", help="提醒 ID、前缀或列表序号")
+    p_undo.set_defaults(func=cmd_undo)
+
+    p_rm = sub.add_parser("remove", aliases=["rm", "delete"], help="删除提醒")
+    p_rm.add_argument("target", help="提醒 ID、前缀或列表序号")
+    p_rm.set_defaults(func=cmd_remove)
+
+    p_hook = sub.add_parser("hook", help="Antigravity SessionStart Hook 模式")
+    p_hook.set_defaults(func=cmd_hook)
+
+    return parser
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        args.all = False
+        args.json = False
+        return cmd_list(args)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

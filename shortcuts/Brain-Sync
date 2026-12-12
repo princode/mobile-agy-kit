@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Termux:Widget — 一键手动双端同步
+export PATH="${HOME}/.local/bin:${PATH}"
+"${HOME}/.local/bin/brain-sync" pull || true
+"${HOME}/.local/bin/brain-sync" push || true
+echo ""
+"${HOME}/.local/bin/brain-sync" status || true
+echo ""
+printf '按回车键关闭...'
+IFS= read -r _ || true

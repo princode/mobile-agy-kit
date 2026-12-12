@@ -1,0 +1,146 @@
+#!/usr/bin/env bash
+#
+# brain-capture (alias: q) — 1 秒灵感速记到 ~/brain/inbox/YYYY-MM-DD.md
+#
+
+set -euo pipefail
+
+BRAIN_DIR="${BRAIN_DIR:-${HOME}/brain}"
+INBOX_DIR="${BRAIN_DIR}/inbox"
+AUTO_PUSH="${BRAIN_CAPTURE_AUTO_PUSH:-0}"
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET='\033[0m' C_GREEN='\033[32m' C_CYAN='\033[36m' C_YELLOW='\033[33m' C_DIM='\033[2m'
+else
+  C_RESET='' C_GREEN='' C_CYAN='' C_YELLOW='' C_DIM=''
+fi
+
+usage() {
+  cat <<'EOF'
+q / brain-capture — 1 秒灵感速记到 inbox/YYYY-MM-DD.md
+
+用法:
+  q <内容...>                     立即追加到今日收件箱 inbox/YYYY-MM-DD.md
+  q -t idea,work <内容...>        附加标签 (#idea #work)
+  q --todo <内容...>              以复选框待办 (- [ ]) 形式记录
+  q --push <内容...>              写入后立即后台同步推送
+  q -l | --list                   查看今日收件箱全部速记
+  echo "内容" | q                 从标准输入管道速记
+  q                               无参数时进入单行交互速记（适合桌面快捷方式）
+EOF
+}
+
+TAGS=""
+AS_TODO=0
+DO_PUSH="${AUTO_PUSH}"
+LIST_ONLY=0
+DATE_OVERRIDE="${BRAIN_CAPTURE_DATE:-}"
+TEXT_PARTS=()
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -t|--tag|--tags)
+      [ -n "${2:-}" ] || { echo "[ERR] -t/--tag 需要标签内容" >&2; exit 1; }
+      TAGS="$2"
+      shift
+      ;;
+    --tag=*|--tags=*)
+      TAGS="${1#*=}"
+      ;;
+    --todo|--task)
+      AS_TODO=1
+      ;;
+    --push|-p)
+      DO_PUSH=1
+      ;;
+    --no-push)
+      DO_PUSH=0
+      ;;
+    -l|--list)
+      LIST_ONLY=1
+      ;;
+    --date)
+      DATE_OVERRIDE="${2:-}"
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    --)
+      shift
+      while [ "$#" -gt 0 ]; do
+        TEXT_PARTS+=("$1")
+        shift
+      done
+      break
+      ;;
+    *)
+      TEXT_PARTS+=("$1")
+      ;;
+  esac
+  shift
+done
+
+TODAY="${DATE_OVERRIDE:-$(date '+%Y-%m-%d')}"
+NOW_TIME="$(date '+%H:%M')"
+TARGET_FILE="${INBOX_DIR}/${TODAY}.md"
+
+if [ "${LIST_ONLY}" -eq 1 ]; then
+  if [ -f "${TARGET_FILE}" ]; then
+    printf '%b📥 今日速记 (%s)%b\n' "${C_CYAN}" "${TARGET_FILE}" "${C_RESET}"
+    cat "${TARGET_FILE}"
+  else
+    printf '%b📥 今日 (%s) 暂无速记%b\n' "${C_DIM}" "${TODAY}" "${C_RESET}"
+  fi
+  exit 0
+fi
+
+CONTENT=""
+if [ "${#TEXT_PARTS[@]}" -gt 0 ]; then
+  CONTENT="${TEXT_PARTS[*]}"
+elif [ ! -t 0 ]; then
+  CONTENT="$(cat)"
+else
+  printf '%b⚡ 1秒速记%b (直接回车取消): ' "${C_CYAN}" "${C_RESET}"
+  IFS= read -r CONTENT || true
+fi
+
+# 去除首尾空白
+CONTENT="$(printf '%s' "${CONTENT}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')"
+if [ -z "${CONTENT}" ]; then
+  printf '%b已取消（内容为空）%b\n' "${C_YELLOW}" "${C_RESET}"
+  exit 0
+fi
+
+mkdir -p "${INBOX_DIR}"
+if [ ! -f "${TARGET_FILE}" ]; then
+  printf '# %s 灵感收件箱\n\n' "${TODAY}" > "${TARGET_FILE}"
+fi
+
+TAG_PREFIX=""
+if [ -n "${TAGS}" ]; then
+  IFS=',' read -r -a tag_arr <<< "${TAGS}"
+  for t in "${tag_arr[@]}"; do
+    t="$(printf '%s' "${t}" | sed 's/^[[:space:]#]*//;s/[[:space:]]*$//')"
+    [ -n "${t}" ] && TAG_PREFIX+="#${t} "
+  done
+fi
+
+BULLET="-"
+[ "${AS_TODO}" -eq 1 ] && BULLET="- [ ]"
+
+# 多行输入时缩进续行保持 Markdown 列表结构整洁
+if printf '%s' "${CONTENT}" | grep -q $'\n'; then
+  FIRST_LINE="$(printf '%s' "${CONTENT}" | head -n 1)"
+  REST_LINES="$(printf '%s' "${CONTENT}" | tail -n +2 | sed 's/^/  /')"
+  printf '%s [%s] %s%s\n%s\n' "${BULLET}" "${NOW_TIME}" "${TAG_PREFIX}" "${FIRST_LINE}" "${REST_LINES}" >> "${TARGET_FILE}"
+else
+  printf '%s [%s] %s%s\n' "${BULLET}" "${NOW_TIME}" "${TAG_PREFIX}" "${CONTENT}" >> "${TARGET_FILE}"
+fi
+
+printf '%b✓ 已速记%b → inbox/%s.md %b[%s]%b\n' "${C_GREEN}" "${C_RESET}" "${TODAY}" "${C_DIM}" "${NOW_TIME}" "${C_RESET}"
+
+if [ "${DO_PUSH}" -eq 1 ] && command -v brain-sync >/dev/null 2>&1; then
+  BRAIN_DIR="${BRAIN_DIR}" brain-sync push --auto -m "capture: ${TODAY} ${NOW_TIME}" >/dev/null 2>&1 || true
+fi

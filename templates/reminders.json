@@ -1,0 +1,17 @@
+{
+  "version": 1,
+  "reminders": [
+    {
+      "id": "weekly-review",
+      "title": "整理本周 inbox 速记与复盘",
+      "schedule": "weekly",
+      "weekday": 7,
+      "lead_days": 1,
+      "notes": "运行 ai 后让它帮我整理本周 inbox/",
+      "enabled": true,
+      "created_at": "2026-01-01",
+      "last_done": null,
+      "done_periods": []
+    }
+  ]
+}

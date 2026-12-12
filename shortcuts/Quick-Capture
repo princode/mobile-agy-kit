@@ -1,0 +1,5 @@
+#!/usr/bin/env bash
+# Termux:Widget — 桌面 1 秒灵感速记到 inbox/YYYY-MM-DD.md
+export PATH="${HOME}/.local/bin:${PATH}"
+"${HOME}/.local/bin/q" --push
+sleep 1.5

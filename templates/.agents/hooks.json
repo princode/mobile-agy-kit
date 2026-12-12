@@ -1,0 +1,11 @@
+{
+  "personal-brain-remind": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "brain-remind hook",
+        "timeout": 10
+      }
+    ]
+  }
+}

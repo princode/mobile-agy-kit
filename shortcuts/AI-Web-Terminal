@@ -1,0 +1,4 @@
+#!/usr/bin/env bash
+# Termux:Widget — 启动本机 127.0.0.1:7681 Web 终端（中文输入法兜底）
+export PATH="${HOME}/.local/bin:${PATH}"
+exec "${HOME}/.local/bin/ai" --web

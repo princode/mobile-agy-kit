@@ -1,0 +1,409 @@
+#!/usr/bin/env bash
+#
+# brain-sync — 私人大脑双端 Git 同步工具 (pull / push / status / link)
+#
+
+set -euo pipefail
+
+BRAIN_DIR="${BRAIN_DIR:-${HOME}/brain}"
+PROXY_ENV_FILE="${HOME}/.config/mobile-agy-kit/proxy.env"
+DEFAULT_TIMEOUT="${BRAIN_SYNC_TIMEOUT:-15}"
+
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET='\033[0m' C_BOLD='\033[1m' C_CYAN='\033[36m'
+  C_GREEN='\033[32m' C_YELLOW='\033[33m' C_RED='\033[31m'
+else
+  C_RESET='' C_BOLD='' C_CYAN='' C_GREEN='' C_YELLOW='' C_RED=''
+fi
+
+info() { printf '%b[SYNC]%b %s\n' "${C_CYAN}" "${C_RESET}" "$*"; }
+ok()   { printf '%b[ OK ]%b %s\n' "${C_GREEN}" "${C_RESET}" "$*"; }
+warn() { printf '%b[WARN]%b %s\n' "${C_YELLOW}" "${C_RESET}" "$*" >&2; }
+err()  { printf '%b[ERR ]%b %s\n' "${C_RED}" "${C_RESET}" "$*" >&2; }
+
+usage() {
+  cat <<'EOF'
+brain-sync — 私人大脑 Git 双端同步
+
+用法:
+  brain-sync pull   [--timeout 15]               拉取远端变更 (pull --rebase --autostash)
+  brain-sync push   [--message "..."] [--auto] [--timeout 15]
+                                                 自动提交本地变更并推送到远端
+  brain-sync status                              查看分支、远端、未同步变更与最近提交
+  brain-sync link   <git-remote-url> [--branch main]
+                                                 绑定或更新私人大脑 GitHub 远端仓库
+
+环境变量:
+  BRAIN_DIR          大脑目录（默认: ~/brain）
+  BRAIN_SYNC_TIMEOUT 网络操作超时秒数（默认: 15）
+EOF
+}
+
+load_proxy() {
+  if [ -f "${PROXY_ENV_FILE}" ]; then
+    # shellcheck disable=SC1090
+    source "${PROXY_ENV_FILE}" || true
+  fi
+}
+
+setup_git_env() {
+  export GIT_TERMINAL_PROMPT=0
+  if [ -z "${GIT_SSH_COMMAND:-}" ]; then
+    export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o ConnectTimeout=10 -o StrictHostKeyChecking=accept-new"
+  fi
+}
+
+device_label() {
+  if [ -n "${TERMUX_VERSION:-}" ] || [ "$(uname -o 2>/dev/null || true)" = "Android" ]; then
+    printf 'termux'
+  elif [ "$(uname -s 2>/dev/null || true)" = "Darwin" ]; then
+    printf 'macos'
+  else
+    hostname -s 2>/dev/null || printf 'linux'
+  fi
+}
+
+run_with_timeout() {
+  local secs="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${secs}s" "$@"
+    return $?
+  elif command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "${secs}s" "$@"
+    return $?
+  elif command -v python3 >/dev/null 2>&1; then
+    python3 -c '
+import subprocess, sys
+secs = float(sys.argv[1])
+try:
+    p = subprocess.run(sys.argv[2:], timeout=secs)
+    sys.exit(p.returncode)
+except subprocess.TimeoutExpired:
+    sys.exit(124)
+' "${secs}" "$@"
+    return $?
+  else
+    "$@"
+    return $?
+  fi
+}
+
+ensure_repo() {
+  if [ ! -d "${BRAIN_DIR}/.git" ]; then
+    err "${BRAIN_DIR} 尚未初始化为 Git 仓库（请先运行 setup-termux.sh 或 brain-sync link <url>）"
+    exit 1
+  fi
+}
+
+ensure_git_identity() {
+  if [ -z "$(git -C "${BRAIN_DIR}" config user.name 2>/dev/null || true)" ]; then
+    git -C "${BRAIN_DIR}" config user.name "$(whoami 2>/dev/null || echo brain-user)"
+  fi
+  if [ -z "$(git -C "${BRAIN_DIR}" config user.email 2>/dev/null || true)" ]; then
+    git -C "${BRAIN_DIR}" config user.email "brain@local.mobile-agy-kit"
+  fi
+}
+
+has_remote() {
+  git -C "${BRAIN_DIR}" remote get-url origin >/dev/null 2>&1
+}
+
+cmd_pull() {
+  local timeout_s="${DEFAULT_TIMEOUT}"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --timeout)
+        timeout_s="${2:-${DEFAULT_TIMEOUT}}"
+        shift
+        ;;
+      --timeout=*)
+        timeout_s="${1#*=}"
+        ;;
+      *)
+        err "pull 未知参数: $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  ensure_repo
+  if ! has_remote; then
+    warn "尚未关联远端仓库（运行 brain-sync link <git-url> 绑定）"
+    return 0
+  fi
+
+  local branch
+  branch="$(git -C "${BRAIN_DIR}" symbolic-ref --short HEAD 2>/dev/null || echo main)"
+  info "拉取 origin/${branch} (限时 ${timeout_s}s)..."
+
+  # 检查远端分支是否存在（全新空仓库时跳过 pull）
+  local ls_rc=0
+  local remote_refs=""
+  remote_refs="$(run_with_timeout "${timeout_s}" git -C "${BRAIN_DIR}" ls-remote --heads origin "${branch}" 2>/dev/null)" || ls_rc=$?
+  if [ "${ls_rc}" -eq 124 ]; then
+    warn "拉取超时 (${timeout_s}s)，保留本地状态"
+    return 124
+  elif [ "${ls_rc}" -ne 0 ]; then
+    warn "无法连接远端仓库（请检查网络/代理或 SSH 公钥）"
+    return "${ls_rc}"
+  fi
+  if [ -z "${remote_refs}" ]; then
+    info "远端仓库尚无 ${branch} 分支，等待首次推送"
+    return 0
+  fi
+
+  local rc=0
+  run_with_timeout "${timeout_s}" git -C "${BRAIN_DIR}" pull --rebase --autostash origin "${branch}" || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    ok "拉取完成 (origin/${branch})"
+    return 0
+  fi
+
+  if [ -d "${BRAIN_DIR}/.git/rebase-merge" ] || [ -d "${BRAIN_DIR}/.git/rebase-apply" ]; then
+    git -C "${BRAIN_DIR}" rebase --abort >/dev/null 2>&1 || true
+    warn "检测到 rebase 冲突并已自动中止，请手动检查文件后重试"
+  elif [ "${rc}" -eq 124 ]; then
+    warn "pull 超时 (${timeout_s}s)"
+  else
+    warn "pull 失败 (exit ${rc})"
+  fi
+  return "${rc}"
+}
+
+cmd_push() {
+  local timeout_s="${DEFAULT_TIMEOUT}"
+  local commit_msg=""
+  local auto_mode=0
+
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --timeout)
+        timeout_s="${2:-${DEFAULT_TIMEOUT}}"
+        shift
+        ;;
+      --timeout=*)
+        timeout_s="${1#*=}"
+        ;;
+      -m|--message)
+        commit_msg="${2:-}"
+        shift
+        ;;
+      --auto)
+        auto_mode=1
+        ;;
+      *)
+        err "push 未知参数: $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  ensure_repo
+  ensure_git_identity
+
+  local dirty
+  dirty="$(git -C "${BRAIN_DIR}" status --porcelain)"
+  if [ -n "${dirty}" ]; then
+    if [ -z "${commit_msg}" ]; then
+      commit_msg="sync($(device_label)): $(date '+%Y-%m-%d %H:%M')"
+    fi
+    git -C "${BRAIN_DIR}" add -A
+    if ! git -C "${BRAIN_DIR}" diff --cached --quiet; then
+      git -C "${BRAIN_DIR}" commit -m "${commit_msg}" --quiet
+      ok "已本地提交: ${commit_msg}"
+    fi
+  elif [ "${auto_mode}" -eq 0 ]; then
+    info "工作区无新增改动"
+  fi
+
+  if ! has_remote; then
+    [ "${auto_mode}" -eq 0 ] && warn "未配置 origin 远端，仅保存了本地提交（运行 brain-sync link <url> 关联）"
+    return 0
+  fi
+
+  # 确认至少有一个提交可推
+  if ! git -C "${BRAIN_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+    [ "${auto_mode}" -eq 0 ] && info "仓库暂无提交记录"
+    return 0
+  fi
+
+  local branch
+  branch="$(git -C "${BRAIN_DIR}" symbolic-ref --short HEAD 2>/dev/null || echo main)"
+
+  # 检查是否领先远端（若无改动且未领先，auto 模式静默退出）
+  local upstream="origin/${branch}"
+  if [ "${auto_mode}" -eq 1 ] && [ -z "${dirty}" ] && git -C "${BRAIN_DIR}" rev-parse --verify "${upstream}" >/dev/null 2>&1; then
+    local ahead
+    ahead="$(git -C "${BRAIN_DIR}" rev-list --count "${upstream}..HEAD" 2>/dev/null || echo 0)"
+    if [ "${ahead}" -eq 0 ]; then
+      return 0
+    fi
+  fi
+
+  info "推送到 origin/${branch} (限时 ${timeout_s}s)..."
+  local rc=0
+  run_with_timeout "${timeout_s}" git -C "${BRAIN_DIR}" push -u origin "${branch}" --quiet 2>/dev/null || rc=$?
+  if [ "${rc}" -eq 0 ]; then
+    ok "已推送至远端 origin/${branch}"
+    return 0
+  fi
+
+  # 若远端有新提交导致非快进拒绝，自动 pull --rebase 再重试推送一次
+  if [ "${rc}" -ne 124 ]; then
+    warn "远端有更新，尝试自动 rebase 后重新推送..."
+    if cmd_pull --timeout "${timeout_s}"; then
+      rc=0
+      run_with_timeout "${timeout_s}" git -C "${BRAIN_DIR}" push -u origin "${branch}" --quiet 2>/dev/null || rc=$?
+      if [ "${rc}" -eq 0 ]; then
+        ok "rebase 后推送成功 (origin/${branch})"
+        return 0
+      fi
+    fi
+  fi
+
+  warn "推送未完成（可能离线或超时），本地提交已安全保留，下次联网将自动同步"
+  return "${rc}"
+}
+
+cmd_status() {
+  ensure_repo
+  local branch remote_url
+  branch="$(git -C "${BRAIN_DIR}" symbolic-ref --short HEAD 2>/dev/null || echo '(detached)')"
+  remote_url="$(git -C "${BRAIN_DIR}" remote get-url origin 2>/dev/null || echo '(未绑定)')"
+
+  printf '%b🧠 私人大脑同步状态%b\n' "${C_BOLD}${C_CYAN}" "${C_RESET}"
+  printf '  目录: %s\n' "${BRAIN_DIR}"
+  printf '  分支: %s\n' "${branch}"
+  printf '  远端: %s\n' "${remote_url}"
+
+  if git -C "${BRAIN_DIR}" rev-parse --verify "origin/${branch}" >/dev/null 2>&1; then
+    local counts ahead behind
+    counts="$(git -C "${BRAIN_DIR}" rev-list --left-right --count "HEAD...origin/${branch}" 2>/dev/null || echo '0 0')"
+    ahead="$(printf '%s' "${counts}" | awk '{print $1}')"
+    behind="$(printf '%s' "${counts}" | awk '{print $2}')"
+    printf '  同步: 领先远端 %s 个提交 / 落后远端 %s 个提交\n' "${ahead}" "${behind}"
+  fi
+
+  local changes
+  changes="$(git -C "${BRAIN_DIR}" status --short)"
+  if [ -n "${changes}" ]; then
+    printf '\n%b未提交改动:%b\n' "${C_YELLOW}" "${C_RESET}"
+    printf '%s\n' "${changes}"
+  else
+    printf '  状态: %b工作区干净%b\n' "${C_GREEN}" "${C_RESET}"
+  fi
+
+  if git -C "${BRAIN_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+    printf '\n%b最近提交:%b\n' "${C_BOLD}" "${C_RESET}"
+    git -C "${BRAIN_DIR}" log -n 3 --oneline --decorate
+  fi
+}
+
+cmd_link() {
+  local remote_url="${1:-}"
+  shift || true
+  local branch="main"
+  while [ "$#" -gt 0 ]; do
+    case "$1" in
+      --branch|-b)
+        branch="${2:-main}"
+        shift
+        ;;
+      *)
+        err "link 未知参数: $1"
+        return 1
+        ;;
+    esac
+    shift
+  done
+
+  if [ -z "${remote_url}" ]; then
+    err "请提供 Git 远端仓库地址，例如:"
+    err "  brain-sync link git@github.com:<你的账号>/<私有大脑仓库>.git"
+    return 1
+  fi
+
+  mkdir -p "${BRAIN_DIR}"
+  if [ ! -d "${BRAIN_DIR}/.git" ]; then
+    git -C "${BRAIN_DIR}" init -b "${branch}" >/dev/null 2>&1 || git -C "${BRAIN_DIR}" init >/dev/null 2>&1
+  fi
+  ensure_git_identity
+
+  if has_remote; then
+    git -C "${BRAIN_DIR}" remote set-url origin "${remote_url}"
+  else
+    git -C "${BRAIN_DIR}" remote add origin "${remote_url}"
+  fi
+  ok "已绑定远端 origin -> ${remote_url}"
+
+  # 测试远端连通性并做首次同步
+  info "测试远端连通性..."
+  local remote_heads=""
+  local ls_rc=0
+  remote_heads="$(run_with_timeout "${DEFAULT_TIMEOUT}" git -C "${BRAIN_DIR}" ls-remote --heads origin 2>&1)" || ls_rc=$?
+  if [ "${ls_rc}" -ne 0 ]; then
+    warn "暂无法访问远端（若使用 SSH，请先将 ~/.ssh/id_ed25519.pub 添加到 GitHub）"
+    warn "详细输出: ${remote_heads}"
+    return "${ls_rc}"
+  fi
+
+  # 确保当前本地有初始提交
+  if ! git -C "${BRAIN_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+    git -C "${BRAIN_DIR}" add -A
+    if ! git -C "${BRAIN_DIR}" diff --cached --quiet; then
+      git -C "${BRAIN_DIR}" commit -m "init($(device_label)): initialize personal brain" --quiet
+    fi
+  fi
+
+  if [ -z "${remote_heads}" ]; then
+    info "检测到远端为空仓库，执行首次推送..."
+    if git -C "${BRAIN_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+      git -C "${BRAIN_DIR}" branch -M "${branch}"
+      run_with_timeout "${DEFAULT_TIMEOUT}" git -C "${BRAIN_DIR}" push -u origin "${branch}"
+      ok "首次推送完成！现在电脑与手机已可双端同步"
+    fi
+  else
+    info "检测到远端已有历史提交，拉取并合并..."
+    run_with_timeout "${DEFAULT_TIMEOUT}" git -C "${BRAIN_DIR}" fetch origin "${branch}" || true
+    if git -C "${BRAIN_DIR}" rev-parse --verify "origin/${branch}" >/dev/null 2>&1; then
+      git -C "${BRAIN_DIR}" branch -M "${branch}"
+      if git -C "${BRAIN_DIR}" rev-parse --verify HEAD >/dev/null 2>&1; then
+        git -C "${BRAIN_DIR}" pull --rebase --autostash origin "${branch}" \
+          || git -C "${BRAIN_DIR}" pull --allow-unrelated-histories --no-edit origin "${branch}" \
+          || warn "自动合并遇到冲突，请手动解决后运行 brain-sync push"
+      else
+        git -C "${BRAIN_DIR}" checkout -B "${branch}" "origin/${branch}"
+      fi
+      git -C "${BRAIN_DIR}" branch --set-upstream-to="origin/${branch}" "${branch}" >/dev/null 2>&1 || true
+      ok "已与远端仓库完成关联与拉取"
+    fi
+  fi
+}
+
+main() {
+  load_proxy
+  setup_git_env
+
+  local sub="${1:-status}"
+  shift || true
+
+  case "${sub}" in
+    pull)   cmd_pull "$@" ;;
+    push)   cmd_push "$@" ;;
+    status) cmd_status "$@" ;;
+    link)   cmd_link "$@" ;;
+    -h|--help|help)
+      usage
+      ;;
+    *)
+      err "未知子命令: ${sub}"
+      usage
+      exit 1
+      ;;
+  esac
+}
+
+main "$@"

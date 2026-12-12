@@ -1,0 +1,16 @@
+export PATH="${HOME}/.local/bin:${PATH}"
+export BRAIN_DIR="${BRAIN_DIR:-__BRAIN_DIR__}"
+export LANG="${LANG:-en_US.UTF-8}"
+
+# 自动加载持久化本地代理配置（由 brain-proxy 管理）
+if [ -f "${HOME}/.config/mobile-agy-kit/proxy.env" ]; then
+  # shellcheck disable=SC1091
+  source "${HOME}/.config/mobile-agy-kit/proxy.env"
+fi
+
+# 便捷别名（~/.local/bin 同时提供软链，非交互 shell / Widget 也可直接调用）
+alias brain='ai'
+alias q='brain-capture'
+alias br='brain-remind'
+alias bs='brain-sync'
+alias bd='brain-doctor'
